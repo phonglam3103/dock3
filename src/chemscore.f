@@ -16,7 +16,7 @@ c------------------------------------------------------------------------
      &    sra, srb, atom_vdwtype,
      &    abval_precomp, ngrd, 
      &    maxatm, maxatmpos, maxtyv, 
-     &    bmpvdw, vdwasum, vdwbsum, numscored, bumped)
+     &    vdwasum, vdwbsum, numscored)
 
       use vdwconsts
 
@@ -37,11 +37,9 @@ c input variables
       real, intent(in) :: abval_precomp(2, 8, ngrd) !actual grid values of vdw scores,
           ! precomputed a la the Carchia optimizations
       integer, intent(in) :: ngrd !how many grid points there are, dynamically changes each run
-      real, intent(in) :: bmpvdw !bump threshold for early exit
 c return values
       real, intent(inout) :: vdwasum, vdwbsum !where to put scores
       integer, intent(inout) :: numscored !keeps track of how many atom positions are evaluated
-      logical, intent(out) :: bumped !true if early exit due to bump
 
       real avdw, bvdw
 c       avdw: vdw repulsion energy of a ligand atom
@@ -58,7 +56,6 @@ c       bvdw: vdw dispersion energy of a ligand atom
 
       vdwasum = 0.0
       vdwbsum = 0.0
-      bumped = .false.
 
       do block_idx = atomstart, atomend, 8
         n_in_block = min(8, atomend - block_idx + 1)
@@ -138,12 +135,6 @@ c       bvdw: vdw dispersion energy of a ligand atom
           vdwbsum = vdwbsum + bvdw
         enddo
 
-        ! EARLY EXIT: Check if bumped after each block
-        if ((vdwasum - vdwbsum) .gt. bmpvdw) then
-          bumped = .true.
-          numscored = numscored + 1
-          return
-        endif
       enddo
 
       numscored = numscored + 1
