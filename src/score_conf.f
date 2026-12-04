@@ -4,7 +4,40 @@ c     been transformed and put into xatm appropriately
       module score_conf
 
       implicit none
+
+c     per-atom workspace. these used to be automatic arrays, so every call
+c     allocated and freed five arrays on the heap; calc_score_conf is called
+c     once per conformation per orientation (millions of times per ligand),
+c     which made malloc/free a measurable part of the run time. they hold no
+c     state between calls: each is filled before it is read.
+      real, allocatable, save :: potent(:) !the electrostatic potential at each atom,
+            !set in phipdb and used in charge but then discarded
+      real, allocatable, save :: gistvec(:)
+      real, allocatable, save :: rec_d_energy(:) !receptor desolvation energy
+      real, allocatable, save :: recdes_energy(:) !the receptor desolvation
+            !energy of each atom, in kT (needs converted still)
+      real, allocatable, save :: ligdes_energy(:) !ligand desolvation energy, kT
+      integer, save :: atom_work_size = 0 !how big the above currently are
+
       contains
+
+c     make sure the per-atom workspace holds at least natoms entries
+      subroutine grow_atom_work(natoms)
+
+      integer, intent(in) :: natoms
+
+      if (atom_work_size .ge. natoms) then
+        return
+      endif
+      if (allocated(potent)) then
+        deallocate(potent, gistvec, rec_d_energy, recdes_energy,
+     &      ligdes_energy)
+      endif
+      allocate(potent(natoms), gistvec(natoms), rec_d_energy(natoms),
+     &    recdes_energy(natoms), ligdes_energy(natoms))
+      atom_work_size = natoms
+      return
+      end subroutine grow_atom_work
 
       subroutine calc_score_conf(conf, options0, db2lig, grids0,
      &    vdwmap0, phimap0, recdes0, ligdes0, gist0, 
@@ -52,16 +85,9 @@ c return variables
       integer, intent(inout) :: lengistilc
   
       integer atomstart, atomend !temp/loop variables
-      real potent(db2lig%total_atoms) !the electrostatic potential at each atom, 
-            !set in phipdb and used in charge but then discarded, so only needed
-            !here, doesn't need to be global
-      real gistvec(db2lig%total_atoms)
-      real rec_d_energy(db2lig%total_atoms)!receptor desolvation energy
-      real recdes_energy(db2lig%total_atoms) !the receptor desolvation energy
-            !of each atom, in kT (needs converted still)
-      real ligdes_energy(db2lig%total_atoms) !ligand desolvation energy, kT
 
 
+      call grow_atom_work(db2lig%total_atoms)
       atomstart = db2lig%conf_coord(1, conf) !atom index of start
       atomend = db2lig%conf_coord(2, conf) !same but end (2)
       call calc_chemscore(atomstart, atomend,
