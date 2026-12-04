@@ -65,6 +65,7 @@ c return variables
       integer :: confstat !return value
 
       logical temp_status !temporary status holder
+      logical fused_check !true when the grid check was done while transforming
       real asum, bsum !temp holders for vdw energy
 
       integer count, tempcoord, tempatom
@@ -79,10 +80,13 @@ c     ! these arrays are used so that we are not double counting voxals.
  77   format(A,I5,A,A3,A,I6,A,F7.3,A,F7.3,A,F7.3)
 
       !check if this is a covalent run 
+      fused_check = .false.
       if (options0%dockovalent .eqv. .false.) then
-         !transform this conf into transfm_coords
-         call run_transfm_conf(conf, current_match, db2lig,
-     &        match, maxor)     !match-picked transformation
+         !transform this conf into transfm_coords, checking the grid limits
+         !in the same pass
+         fused_check = .true.
+         temp_status = transfm_conf_in_grids(conf, current_match,
+     &        db2lig, match, maxor, allminlimits, allmaxlimits)
       else
          do tempcoord = db2lig%conf_coord(1, conf), 
      &        db2lig%conf_coord(2, conf)
@@ -100,8 +104,10 @@ c     ! these arrays are used so that we are not double counting voxals.
       !if (temp_status .eqv. .true.) then !outside grid, quit now
 c      write(6,*) "I AM in doall_confs."
 c      write(6,*) "temp_status is", temp_status
-      temp_status = atom_out_of_grids(conf, db2lig,
-     &    allminlimits, allmaxlimits) !do outside grid stuff
+      if (.not. fused_check) then !covalent runs copy coords, so still check
+        temp_status = atom_out_of_grids(conf, db2lig,
+     &      allminlimits, allmaxlimits) !do outside grid stuff
+      endif
       if (temp_status .eqv. .true.) then !outside grid, quit now
         confstat = OUTSIDEGRIDS !see status.h
 c      write(6,*) "temp_status is", temp_status
