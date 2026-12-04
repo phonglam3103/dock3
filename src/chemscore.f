@@ -45,96 +45,71 @@ c return values
 c       avdw: vdw repulsion energy of a ligand atom
 c       bvdw: vdw dispersion energy of a ligand atom
 
-      integer :: i, n_in_block, block_idx, atomindex, count, array_index
-      real :: x_tmp(8), y_tmp(8), z_tmp(8)
-      real :: xgr_tmp(8), ygr_tmp(8), zgr_tmp(8)
-      integer :: nx_tmp(8), ny_tmp(8), nz_tmp(8)
-      integer :: array_idx_tmp(8)
-      integer :: atom_idx_tmp(8)
-      real :: a_val(8, 8), b_val(8, 8) ! [coeff_idx, atom_in_block]
-      real :: apt_tmp(8), bpt_tmp(8)
+      integer :: count, atomindex, array_index
+      integer :: nx, ny, nz
+      integer :: xstride, ystride, zstride !grid strides, loop invariant
+      real :: offx, offy, offz !grid origin, loop invariant
+      real :: xtmp, ytmp, ztmp
+      real :: xgr, ygr, zgr
+      real :: apt, bpt
 
       vdwasum = 0.0
       vdwbsum = 0.0
 
-      do block_idx = atomstart, atomend, 8
-        n_in_block = min(8, atomend - block_idx + 1)
+c     these do not change across atoms; keep them out of the loop so the
+c     index arithmetic is two multiply-adds per atom
+      xstride = 1
+      ystride = grdpts(1)
+      zstride = grdpts(1) * grdpts(2)
+      offx = offset(1)
+      offy = offset(2)
+      offz = offset(3)
 
-        ! 1. Gather coordinates and compute grid indices
-        do i = 1, n_in_block
-          count = block_idx + i - 1
-          atomindex = coord_index(2, count)
-          atom_idx_tmp(i) = atomindex
-          
-          x_tmp(i) = (transfm_coords(1, atomindex) - offset(1)) 
-     &               * invgrid
-          y_tmp(i) = (transfm_coords(2, atomindex) - offset(2)) 
-     &               * invgrid
-          z_tmp(i) = (transfm_coords(3, atomindex) - offset(3)) 
-     &               * invgrid
+c     one atom position at a time. the atoms are summed in the same order
+c     as before, so the result is bit-for-bit the same; the 8-atom blocking
+c     this replaces spilled its gathered coefficients to 128 floats of
+c     scratch per block, which cost more than it saved.
+      do count = atomstart, atomend
+        atomindex = coord_index(2, count)
 
-          nx_tmp(i) = int(x_tmp(i))
-          ny_tmp(i) = int(y_tmp(i))
-          nz_tmp(i) = int(z_tmp(i))
+c       position in grid units, and the cell it falls in
+        xtmp = (transfm_coords(1, atomindex) - offx) * invgrid
+        ytmp = (transfm_coords(2, atomindex) - offy) * invgrid
+        ztmp = (transfm_coords(3, atomindex) - offz) * invgrid
 
-          xgr_tmp(i) = x_tmp(i) - float(nx_tmp(i))
-          ygr_tmp(i) = y_tmp(i) - float(ny_tmp(i))
-          zgr_tmp(i) = z_tmp(i) - float(nz_tmp(i))
+        nx = int(xtmp)
+        ny = int(ytmp)
+        nz = int(ztmp)
 
-          array_idx_tmp(i) = grdpts(1)*grdpts(2)*nz_tmp(i) + 
-     &                       grdpts(1)*ny_tmp(i) + nx_tmp(i) + 1
-        enddo
+        xgr = xtmp - float(nx)
+        ygr = ytmp - float(ny)
+        zgr = ztmp - float(nz)
 
-        ! 2. Gather interpolation coefficients
-        do i = 1, n_in_block
-          array_index = array_idx_tmp(i)
-          ! AVAL coefficients
-          a_val(1, i) = abval_precomp(AVAL_INDEX, 1, array_index)
-          a_val(2, i) = abval_precomp(AVAL_INDEX, 2, array_index)
-          a_val(3, i) = abval_precomp(AVAL_INDEX, 3, array_index)
-          a_val(4, i) = abval_precomp(AVAL_INDEX, 4, array_index)
-          a_val(5, i) = abval_precomp(AVAL_INDEX, 5, array_index)
-          a_val(6, i) = abval_precomp(AVAL_INDEX, 6, array_index)
-          a_val(7, i) = abval_precomp(AVAL_INDEX, 7, array_index)
-          a_val(8, i) = abval_precomp(AVAL_INDEX, 8, array_index)
-          
-          ! BVAL coefficients
-          b_val(1, i) = abval_precomp(BVAL_INDEX, 1, array_index)
-          b_val(2, i) = abval_precomp(BVAL_INDEX, 2, array_index)
-          b_val(3, i) = abval_precomp(BVAL_INDEX, 3, array_index)
-          b_val(4, i) = abval_precomp(BVAL_INDEX, 4, array_index)
-          b_val(5, i) = abval_precomp(BVAL_INDEX, 5, array_index)
-          b_val(6, i) = abval_precomp(BVAL_INDEX, 6, array_index)
-          b_val(7, i) = abval_precomp(BVAL_INDEX, 7, array_index)
-          b_val(8, i) = abval_precomp(BVAL_INDEX, 8, array_index)
-        enddo
+        array_index = zstride*nz + ystride*ny + xstride*nx + 1
 
-        ! 3. Compute interpolated values using FMA Factorization
-        do i = 1, n_in_block
-          apt_tmp(i) = zgr_tmp(i) * (ygr_tmp(i) * 
-     &                 (xgr_tmp(i) * a_val(1,i) + a_val(4,i)) + 
-     &                 (xgr_tmp(i) * a_val(3,i) + a_val(7,i))) + 
-     &                 (ygr_tmp(i) * (xgr_tmp(i) * a_val(2,i) + 
-     &                 a_val(6,i)) + (xgr_tmp(i) * a_val(5,i) + 
-     &                 a_val(8,i)))
+c       trilinear interpolation, factorized so it runs as multiply-adds
+        apt = zgr * (ygr * (xgr * abval_precomp(AVAL_INDEX, 1,
+     &          array_index) + abval_precomp(AVAL_INDEX, 4,
+     &          array_index)) + (xgr * abval_precomp(AVAL_INDEX, 3,
+     &          array_index) + abval_precomp(AVAL_INDEX, 7,
+     &          array_index))) + (ygr * (xgr *
+     &          abval_precomp(AVAL_INDEX, 2, array_index) +
+     &          abval_precomp(AVAL_INDEX, 6, array_index)) + (xgr *
+     &          abval_precomp(AVAL_INDEX, 5, array_index) +
+     &          abval_precomp(AVAL_INDEX, 8, array_index)))
 
-          bpt_tmp(i) = zgr_tmp(i) * (ygr_tmp(i) * 
-     &                 (xgr_tmp(i) * b_val(1,i) + b_val(4,i)) + 
-     &                 (xgr_tmp(i) * b_val(3,i) + b_val(7,i))) + 
-     &                 (ygr_tmp(i) * (xgr_tmp(i) * b_val(2,i) + 
-     &                 b_val(6,i)) + (xgr_tmp(i) * b_val(5,i) + 
-     &                 b_val(8,i)))
-        enddo
+        bpt = zgr * (ygr * (xgr * abval_precomp(BVAL_INDEX, 1,
+     &          array_index) + abval_precomp(BVAL_INDEX, 4,
+     &          array_index)) + (xgr * abval_precomp(BVAL_INDEX, 3,
+     &          array_index) + abval_precomp(BVAL_INDEX, 7,
+     &          array_index))) + (ygr * (xgr *
+     &          abval_precomp(BVAL_INDEX, 2, array_index) +
+     &          abval_precomp(BVAL_INDEX, 6, array_index)) + (xgr *
+     &          abval_precomp(BVAL_INDEX, 5, array_index) +
+     &          abval_precomp(BVAL_INDEX, 8, array_index)))
 
-        ! 4. Sum up the results
-        do i = 1, n_in_block
-          atomindex = atom_idx_tmp(i)
-          avdw = sra(atom_vdwtype(atomindex)) * apt_tmp(i) 
-          bvdw = srb(atom_vdwtype(atomindex)) * bpt_tmp(i)
-          vdwasum = vdwasum + avdw
-          vdwbsum = vdwbsum + bvdw
-        enddo
-
+        vdwasum = vdwasum + sra(atom_vdwtype(atomindex)) * apt
+        vdwbsum = vdwbsum + srb(atom_vdwtype(atomindex)) * bpt
       enddo
 
       numscored = numscored + 1

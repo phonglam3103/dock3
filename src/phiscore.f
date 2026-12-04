@@ -32,65 +32,41 @@ c return variable
       real, intent(inout) :: potent(maxatm) !electrostatic potential at each atom
 
 
-      integer :: i, n_in_block, block_idx, atomindex, count, nx, ny, nz
-      real :: x_tmp(8), y_tmp(8), z_tmp(8)
-      real :: xgr_tmp(8), ygr_tmp(8), zgr_tmp(8)
-      integer :: nx_tmp(8), ny_tmp(8), nz_tmp(8)
-      integer :: atom_idx_tmp(8)
-      real :: a_val(8, 8) ! [coeff_idx, atom_in_block]
+      integer :: atomindex, count, nx, ny, nz
+      real :: xtmp, ytmp, ztmp
+      real :: xgr, ygr, zgr
 
-c     loop over all atoms in blocks of 8
-      do block_idx = atomstart, atomend, 8
-        n_in_block = min(8, atomend - block_idx + 1)
+c     one atom position at a time. same arithmetic in the same order as the
+c     8-atom blocking this replaces, which spilled its gathered coefficients
+c     to scratch arrays.
+      do count = atomstart, atomend
+        atomindex = coord_index(2, count)
 
-        ! 1. Gather coordinates and compute grid indices
-        do i = 1, n_in_block
-          count = block_idx + i - 1
-          atomindex = coord_index(2, count)
-          atom_idx_tmp(i) = atomindex
-          
-          x_tmp(i) = (transfm_coords(1, atomindex) - oldmid(1)) 
-     &               * phiscale + goff
-          y_tmp(i) = (transfm_coords(2, atomindex) - oldmid(2)) 
-     &               * phiscale + goff
-          z_tmp(i) = (transfm_coords(3, atomindex) - oldmid(3)) 
-     &               * phiscale + goff
+        xtmp = (transfm_coords(1, atomindex) - oldmid(1))
+     &         * phiscale + goff
+        ytmp = (transfm_coords(2, atomindex) - oldmid(2))
+     &         * phiscale + goff
+        ztmp = (transfm_coords(3, atomindex) - oldmid(3))
+     &         * phiscale + goff
 
-          nx_tmp(i) = int(x_tmp(i))
-          ny_tmp(i) = int(y_tmp(i))
-          nz_tmp(i) = int(z_tmp(i))
+        nx = int(xtmp)
+        ny = int(ytmp)
+        nz = int(ztmp)
 
-          xgr_tmp(i) = x_tmp(i) - float(nx_tmp(i))
-          ygr_tmp(i) = y_tmp(i) - float(ny_tmp(i))
-          zgr_tmp(i) = z_tmp(i) - float(nz_tmp(i))
-        enddo
+        xgr = xtmp - float(nx)
+        ygr = ytmp - float(ny)
+        zgr = ztmp - float(nz)
 
-        ! 2. Gather interpolation coefficients
-        do i = 1, n_in_block
-          nx = nx_tmp(i)
-          ny = ny_tmp(i)
-          nz = nz_tmp(i)
-          ! These 8 values are contiguous in phimap_precomp
-          a_val(1, i) = phimap_precomp(1, nx, ny, nz)
-          a_val(2, i) = phimap_precomp(2, nx, ny, nz)
-          a_val(3, i) = phimap_precomp(3, nx, ny, nz)
-          a_val(4, i) = phimap_precomp(4, nx, ny, nz)
-          a_val(5, i) = phimap_precomp(5, nx, ny, nz)
-          a_val(6, i) = phimap_precomp(6, nx, ny, nz)
-          a_val(7, i) = phimap_precomp(7, nx, ny, nz)
-          a_val(8, i) = phimap_precomp(8, nx, ny, nz)
-        enddo
-
-        ! 3. Compute potential using FMA Factorization
-        do i = 1, n_in_block
-          atomindex = atom_idx_tmp(i)
-          potent(atomindex) = zgr_tmp(i) * (ygr_tmp(i) * 
-     &                        (xgr_tmp(i) * a_val(1,i) + a_val(4,i)) + 
-     &                        (xgr_tmp(i) * a_val(3,i) + a_val(7,i))) + 
-     &                        (ygr_tmp(i) * (xgr_tmp(i) * a_val(2,i) + 
-     &                        a_val(6,i)) + (xgr_tmp(i) * a_val(5,i) + 
-     &                        a_val(8,i)))
-        enddo
+c       the 8 coefficients are contiguous in phimap_precomp
+        potent(atomindex) = zgr * (ygr *
+     &      (xgr * phimap_precomp(1,nx,ny,nz) +
+     &       phimap_precomp(4,nx,ny,nz)) +
+     &      (xgr * phimap_precomp(3,nx,ny,nz) +
+     &       phimap_precomp(7,nx,ny,nz))) +
+     &      (ygr * (xgr * phimap_precomp(2,nx,ny,nz) +
+     &       phimap_precomp(6,nx,ny,nz)) +
+     &      (xgr * phimap_precomp(5,nx,ny,nz) +
+     &       phimap_precomp(8,nx,ny,nz)))
       enddo
 
       return
