@@ -5,7 +5,7 @@ c RGC 09/2011
       subroutine sphsfromdists(ligstart, recstart, disl, 
      &         disr, maxlig, maxrec, disttol, 
      &         colormatch, ligsphcolor, recsphcolor, 
-     &         colortable, maxpts, maxcol, sphmatches)
+     &         colortable, maxpts, maxcol, sphmatches, matchcount)
 
       implicit none
 
@@ -30,17 +30,15 @@ c outputs!
         !of spheres that meet the distance & sometimes color requirements
 
 c temporary variables used for counting through the various lists/data structs
-      integer matchcount, matchtmp
+      integer matchcount !how many pairs were put in sphmatches (output)
+      integer maxmatches !how many pairs sphmatches can hold
       integer curligpt, currecpt
       real ligdist, distdiff !difference in the distances between 2 pairs of points
 
 c function used to check color matching
       logical color_check !function that returns true if the colors match
 
-      do matchtmp = 1, (maxpts*maxpts/2)+1 !initialization step, clearing output data
-        sphmatches(matchtmp, 1) = 0 !clear the whole array
-        sphmatches(matchtmp, 2) = 0 !clear the whole array
-      enddo
+      maxmatches = (maxpts*maxpts/2)+1
       matchcount = 0 !how many confirmed matches have been found so far
       matchcount = matchcount + 1 !going to add one
       sphmatches(matchcount, 1) = ligstart !always add this pair
@@ -62,6 +60,9 @@ c this ensures each match is found exactly once (when min ligand index is seed)
                   endif
                 endif
                 !if we get here it means the colors were okay
+                if (matchcount .ge. maxmatches) then !sphmatches is full
+                  return
+                endif
                 matchcount = matchcount + 1
                 sphmatches(matchcount, 1) = curligpt
                 sphmatches(matchcount, 2) = currecpt
@@ -69,8 +70,10 @@ c this ensures each match is found exactly once (when min ligand index is seed)
             endif
           enddo
       enddo
-      !matchcount is now equal to how many added, sphmatches contains
-      !pairs and then 0s once all pairs exhausted
+      !matchcount is now equal to how many added, and is returned so that
+      !combinematches knows where the list ends; entries past matchcount are
+      !not set (clearing the whole array on every call was a large part of
+      !the matching time)
 
       return
       end

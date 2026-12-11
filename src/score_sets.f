@@ -4,7 +4,116 @@ c and flexible receptor scoring
       module score_sets
  
       implicit none
+
+c     workspace. these used to be automatic arrays, so every call allocated
+c     and freed them on the heap; calc_score_sets is called once per
+c     orientation (hundreds of thousands of times per ligand) and
+c     gistgridindex alone is several MB, which made allocation a large part
+c     of the scoring time. none of them carry state between calls: every
+c     element is written before it is read within a call.
+      logical, allocatable, save :: goodset(:,:)
+      real, allocatable, save :: wholevs(:,:), wholees(:,:),
+     &     wholegi(:,:), wholeas(:,:), wholeps(:,:), wholeds(:,:),
+     &     wholerd(:,:), wholehs(:,:), wholers(:,:), wholescore(:,:)
+      real, allocatable, save :: setscore(:,:)
+      real, allocatable, save :: conf_scores(:,:,:)
+      integer, allocatable, save :: conf_status(:,:)
+      real, allocatable, save :: conf_weighted_total(:,:)
+      real, allocatable, save :: set_weighted_total(:,:)
+      integer, allocatable, save :: temp_combo(:)
+      integer, allocatable, save :: gistgridindex(:,:,:)
+      integer, allocatable, save :: lengistgi(:,:)
+c     conf_gen stamps which call last wrote conf_status/conf_scores for a
+c     (conf, grid). a conf counts as "not scored yet" when its stamp is not
+c     the current one, so the per-conf state no longer has to be cleared at
+c     the top of every call. the counter is 64-bit so it cannot wrap around
+c     and make stale entries look current.
+      integer (kind=8), allocatable, save :: conf_gen(:,:)
+      integer (kind=8), save :: cur_gen = 0
+c     getcode builds its string with internal writes, which is far too slow
+c     to redo for every orientation; it only depends on the grid setup.
+      character (len=255), allocatable, save :: reccode_cache(:)
+      logical, allocatable, save :: reccode_known(:)
+      integer, save :: ws_sets = 0, ws_confs = 0, ws_recs = 0
+      integer, save :: ws_combos = 0, ws_group = 0
+
       contains
+
+c     make sure the workspace is big enough for this ligand and receptor set
+      subroutine grow_score_sets_work(nsets, nconfs, nrecs, ncombos,
+     &    ngroup)
+
+      integer, intent(in) :: nsets, nconfs, nrecs, ncombos, ngroup
+
+c     everything is grown together so the recorded sizes always describe
+c     every array; ligands bigger than all seen so far are rare, so the
+c     cost of reallocating the whole workspace at once does not matter.
+      if (allocated(goodset) .and. nsets .le. ws_sets .and.
+     &    nconfs .le. ws_confs .and. nrecs .le. ws_recs .and.
+     &    ncombos .le. ws_combos .and. ngroup .le. ws_group) then
+        return
+      endif
+      if (allocated(goodset)) then
+        deallocate(goodset, setscore, set_weighted_total,
+     &      wholevs, wholees, wholegi, wholeas, wholeps, wholeds,
+     &      wholerd, wholehs, wholers, wholescore, conf_scores,
+     &      conf_status, conf_weighted_total, temp_combo, conf_gen,
+     &      reccode_cache, reccode_known,
+     &      gistgridindex, lengistgi)
+      endif
+      ws_sets = max(nsets, ws_sets)
+      ws_confs = max(nconfs, ws_confs)
+      ws_recs = max(nrecs, ws_recs)
+      ws_combos = max(ncombos, ws_combos)
+      ws_group = max(ngroup, ws_group)
+      allocate(goodset(ws_sets, ws_recs),
+     &    setscore(ws_sets, ws_recs),
+     &    set_weighted_total(ws_sets, ws_recs),
+     &    wholevs(ws_sets, ws_combos), wholees(ws_sets, ws_combos),
+     &    wholegi(ws_sets, ws_combos), wholeas(ws_sets, ws_combos),
+     &    wholeps(ws_sets, ws_combos), wholeds(ws_sets, ws_combos),
+     &    wholerd(ws_sets, ws_combos), wholehs(ws_sets, ws_combos),
+     &    wholers(ws_sets, ws_combos), wholescore(ws_sets, ws_combos),
+     &    conf_scores(8, ws_confs, ws_recs),
+     &    conf_status(ws_confs, ws_recs),
+     &    conf_weighted_total(ws_confs, ws_recs),
+     &    temp_combo(ws_group),
+     &    conf_gen(ws_confs, ws_recs),
+     &    reccode_cache(ws_combos), reccode_known(ws_combos),
+     &    gistgridindex(5000, ws_confs, ws_recs),
+     &    lengistgi(ws_confs, ws_recs))
+      conf_gen(:,:) = -1
+      reccode_known(:) = .false.
+      return
+      end subroutine grow_score_sets_work
+
+c     has this conf already been scored this call and found to bump?
+      function conf_bumped(whichconf, whichgrid) result(isbump)
+
+      use status
+
+      integer, intent(in) :: whichconf, whichgrid
+      logical :: isbump
+
+      isbump = (conf_gen(whichconf, whichgrid) .eq. cur_gen) .and.
+     &    (conf_status(whichconf, whichgrid) .eq. BUMPED)
+      return
+      end function conf_bumped
+
+c     is any receptor grid using a gist grid?
+      function use_gist(options0) result(anygist)
+
+      use optionstype
+
+      type(options), intent(in) :: options0
+      logical :: anygist
+
+      anygist = .false.
+      if (allocated(options0%gistflag)) then
+        anygist = any(options0%gistflag)
+      endif
+      return
+      end function use_gist
 
       subroutine calc_score_sets(current_match, dock_status, 
      &    setstart, setend, db2lig, options0, ligscore, ligscoreeach, 
@@ -61,37 +170,15 @@ c variables
       integer :: set_status !status.h status of the current set
       integer :: place_to_save !insertion point into list
       !not accessed outside of this function so made here
-      logical, dimension(maxsets, options0%total_receptors) :: goodset !for each set overall, used for flexible receptor
       logical :: goodwhole
       logical :: onegood = .false. ! look to see if none are good. 
-      real, dimension(maxsets, grids0%total_combinations) :: 
-     &     wholevs, wholees, wholegi, wholeas, wholeps, 
-     &     wholeds,wholerd, wholehs, wholers, wholescore !score for all the grids (or just 1 if only 1) 
-      real, dimension(maxsets, options0%total_receptors) ::
-     &    setscore !scores per set (whole position)
-c     Packed array for better locality (Array of Structures)
-c     1:vdw, 2:es, 3:gi, 4:as, 5:ps, 6:ds, 7:rd, 8:hs
-      real, dimension(8, maxconfs, options0%total_receptors) :: 
-     &    conf_scores 
-      integer, dimension(maxconfs, options0%total_receptors) :: 
-     &    conf_status !track status of each conf
-      real, dimension(maxconfs, options0%total_receptors) ::
-     &    conf_weighted_total !pre-calculated weighted total score
-      real, dimension(maxsets, options0%total_receptors) ::
-     &    set_weighted_total !accumulated weighted total per set
       character (len=255) :: reccode
-      integer, dimension(grids0%group_len) :: temp_combo !list of grids
       integer :: temp_combo_num !temporary counter for combinations
       integer :: temp_combo_num_grid !temporary variable for grid index in combo
       integer :: tempcoord,tempatom,count
 c     ! this will store the list grid point already asigned to the molecule 
 c     integer,dimension(options0%total_receptors,10000) :: gistgridindex
-      integer,dimension(5000,db2lig%total_confs,
-     &     options0%total_receptors) :: 
-     &     gistgridindex
 c     integer,dimension(100000) :: gistgridindex_cur_rec
-      integer,dimension(db2lig%total_confs,
-     &    options0%total_receptors) :: lengistgi ! this is the curent length of list grid point already asigned to the molecule
 c     just for debugging, jklyu, 2019.03.28
       character (len=*), parameter :: PDBFORM =
      &  '(A6,I5,1X,A4,A1,A3,1X,A1,I4,A1,3X,3F8.3,2F6.2,11X,A2,A2)'
@@ -99,26 +186,32 @@ c     just for debugging, jklyu, 2019.03.28
       integer atomcoord!used to find the right place to put things
 
       logical logged_tconf, logged_oconf
-c     2D bump cache for O(1) lookup: is_bumped(conf, grid)
-      logical, dimension(maxconfs, options0%total_receptors) ::
-     &    is_bumped
       logical :: skip_set
+      logical :: worthsaving !pose is good enough to be saved
 
-c     Initialize bump cache for all grids
-      is_bumped(:,:) = .false.
-      conf_weighted_total(:,:) = 0.0
+      call grow_score_sets_work(maxsets, db2lig%total_confs,
+     &    options0%total_receptors, grids0%total_combinations,
+     &    grids0%group_len)
+
+c     start a new generation: every conf is now "not scored yet" without
+c     having to walk the per-conf arrays, which this routine used to do
+c     three times per call (once per orientation of every ligand).
+      cur_gen = cur_gen + 1
 
       maingrid = grids0%group_part(1, 1) !do the invariant or only grid first
 
-c     intialize to zero the lenth of the gist index list.  
-      do tempconf = 1, db2lig%total_confs ! loop over all 
-        lengistgi(tempconf,maingrid) = 0
-        if (options0%flexible_receptor) then !
-          do flexgrid = 2, options0%total_receptors !
-             lengistgi(tempconf,flexgrid) = 0
-          enddo
-        endif
-      enddo
+c     intialize to zero the lenth of the gist index list. only needed when a
+c     gist grid is actually in use; nothing else reads these.
+      if (use_gist(options0)) then
+        do tempconf = 1, db2lig%total_confs ! loop over all 
+          lengistgi(tempconf,maingrid) = 0
+          if (options0%flexible_receptor) then !
+            do flexgrid = 2, options0%total_receptors !
+               lengistgi(tempconf,flexgrid) = 0
+            enddo
+          endif
+        enddo
+      endif
       !first do the first conf, which is rigid component
       !tempconf = 1 ! db2lig%conf_sorted(1) will equal 1
       tempconf = 1
@@ -126,7 +219,6 @@ c     write(*,*) "starting tempconf = ", tempconf
       !gistgridindex_cur_rec = gistgridindex(:,maingrid)
 c      write(6,*) "I AM in score_sets"
 c      write(6,*) "conf_status before is",conf_status(tempconf, maingrid)
-      call doflush(6)
       conf_status(tempconf, maingrid) = 
      &    run_conf(tempconf, current_match,
      &    db2lig, options0, grids0, maingrid,
@@ -159,26 +251,18 @@ c     &                      db2lig%conf_conection(tempconf),
 
 c      write(6,*) "conf_status after is", conf_status(tempconf, maingrid)
 c      just for debugging turn off the rigidbump check
+      conf_gen(tempconf, maingrid) = cur_gen
       if ((conf_status(tempconf, maingrid) .ne. ALLOKAY) .or. 
      &    (conf_scores(1, tempconf, maingrid) .gt. 
      &    options0%bmpvdwrigid)) then
         dock_status = BUMPED !the new version of bumping, rely on the vdw score
-c       Mark rigid conf as bumped in cache
-        is_bumped(tempconf, maingrid) = .true.
       else !the rigid component isn't terrible, go ahead and score
-c       LAZY EVALUATION: Only score confs on-demand during set iteration
-c       Mark all non-rigid confs as NOTCHECKED - they will be scored
-c       when first encountered in the set loop below
-        do loopconf = 2, db2lig%total_confs
-          do flexgrid = 1, options0%total_receptors
-            conf_status(loopconf, flexgrid) = NOTCHECKED
-          enddo
-        enddo
+c       LAZY EVALUATION: every other conf is unstamped, so it counts as
+c       NOTCHECKED and is scored when first encountered in the set loop below
         do flexgrid = 1, options0%total_receptors !go through every grid & 
                             !set, assemble scores for each combination
-c         Note: is_bumped is now initialized at start, not reset per grid
 c         Skip entire set loop if rigid conf (conf 1) bumped on this grid
-          if (is_bumped(1, flexgrid)) then
+          if (conf_bumped(1, flexgrid)) then
             dock_status = BUMPED
 c           Mark all sets as not good for this grid
             do tempset = setstart, setend
@@ -193,7 +277,7 @@ c           Mark all sets as not good for this grid
 c           Pre-scan: Check if any conformation in this set is already known to be bumped
             do tempconfnum = 2, db2lig%set_conf_len(tempset)
               tempconf = db2lig%set_conf(tempset, tempconfnum)
-              if (is_bumped(tempconf, flexgrid)) then
+              if (conf_bumped(tempconf, flexgrid)) then
                  skip_set = .true.
                  exit
               endif
@@ -218,13 +302,13 @@ c           Init weighted total
                 do tempconfnum = 1, db2lig%set_conf_len(tempset)
                   tempconf = db2lig%set_conf(tempset, tempconfnum)
 c                 Check bump cache first (O(1) lookup)
-                  if (is_bumped(tempconf, flexgrid)) then
+                  if (conf_bumped(tempconf, flexgrid)) then
                     set_status = BUMPED
                     exit
                   endif
                   !build on the fly if necessary
-                  if (conf_status(tempconf, flexgrid) .eq. 
-     &                NOTCHECKED) then !if it hasn't been checked already
+                  if (conf_gen(tempconf, flexgrid) .ne. cur_gen) then
+                    conf_gen(tempconf, flexgrid) = cur_gen
                     conf_status(tempconf, flexgrid) = run_conf(
      &                  tempconf, current_match,
      &                  db2lig, options0, grids0, flexgrid,
@@ -279,10 +363,6 @@ c                   Split lines to respect 72-col limit
                   else if (conf_status(tempconf, flexgrid) .ne. 
      &                 ALLOKAY) then
                     set_status = conf_status(tempconf, flexgrid)
-c                   Mark conf as bumped for O(1) cache lookup
-                    if (conf_status(tempconf,flexgrid).eq.BUMPED) then
-                      is_bumped(tempconf, flexgrid) = .true.
-                    endif
                     exit !break out of loop for this set
                   endif
 c                 Optimized inner loop: accumulate only the weighted total
@@ -309,19 +389,19 @@ c                 Optimized inner loop: accumulate only the weighted total
           enddo      
         enddo
         do temp_combo_num = 1, grids0%total_combinations
-          temp_combo = grids0%all_combos(temp_combo_num, :)
-          reccode = getcode(grids0, temp_combo_num)        
+          temp_combo(1:grids0%group_len) =
+     &        grids0%all_combos(temp_combo_num, 1:grids0%group_len)
+          if (.not. reccode_known(temp_combo_num)) then
+            reccode_cache(temp_combo_num) = getcode(grids0,
+     &          temp_combo_num)
+            reccode_known(temp_combo_num) = .true.
+          endif
+          reccode = reccode_cache(temp_combo_num)
           do tempset = setstart, setend !going through every set as well
             goodwhole = .true.
-            wholevs(tempset, temp_combo_num) = 0.
-            wholees(tempset, temp_combo_num) = 0.
-            wholegi(tempset, temp_combo_num) = 0.
-            wholeas(tempset, temp_combo_num) = 0.
-            wholeps(tempset, temp_combo_num) = 0.
-            wholeds(tempset, temp_combo_num) = 0.
-            wholerd(tempset, temp_combo_num) = 0.
-            wholehs(tempset, temp_combo_num) = 0.
-            wholers(tempset, temp_combo_num) = 0.
+c           only wholescore is needed to decide whether this pose is worth
+c           keeping; the component sums below are cleared and filled in the
+c           reconstruction block, which runs for a small fraction of poses.
             wholescore(tempset, temp_combo_num) = 0.
             do flexgrid = 1, grids0%group_len
               if (goodset(tempset, temp_combo(flexgrid))) then
@@ -348,11 +428,26 @@ c             Lazy check against cutoff
 c             Note: ligscore%pose_score is sorted best (lowest) to worst.
 c             ligscore%savedcount is the number of saved poses.
 c             We want to save if buffer is not full OR if score is better than worst.
-              if ((ligscore%savedcount .lt. options0%nsav) .or. 
-     &            (wholescore(tempset, temp_combo_num) .lt. 
-     &             ligscore%pose_score(ligscore%savedcount))) then
+c             .or. does not short-circuit, so pose_score is only looked at
+c             once something has been saved (savedcount would index 0)
+              worthsaving = ligscore%savedcount .lt. options0%nsav
+              if ((.not. worthsaving) .and.
+     &            (ligscore%savedcount .ge. 1)) then
+                worthsaving = wholescore(tempset, temp_combo_num) .lt.
+     &              ligscore%pose_score(ligscore%savedcount)
+              endif
+              if (worthsaving) then
 
 c               It's a top hit! Reconstruct component scores now.
+                wholevs(tempset, temp_combo_num) = 0.
+                wholees(tempset, temp_combo_num) = 0.
+                wholegi(tempset, temp_combo_num) = 0.
+                wholeas(tempset, temp_combo_num) = 0.
+                wholeps(tempset, temp_combo_num) = 0.
+                wholeds(tempset, temp_combo_num) = 0.
+                wholerd(tempset, temp_combo_num) = 0.
+                wholehs(tempset, temp_combo_num) = 0.
+                wholers(tempset, temp_combo_num) = 0.
                 do flexgrid = 1, grids0%group_len
                    temp_combo_num_grid = temp_combo(flexgrid)
 

@@ -44,6 +44,7 @@ c return variables
 
 c temporary variables for use during matching
       integer count !temporary counter variable
+      integer nsph !how many pairs sphsfromdists put in sphmatches
       !XXX: Changed the 2. (real) to 2 (integer) to please Gfortran
       ! BUG: This likely introduced some sort of bug
       !integer sphmatches(maxpts*maxpts/2., 2) !maxpts times maxpts is if every pair
@@ -65,8 +66,8 @@ c     Use sphsfromdists with canonical ordering (ligand indices > seed only)
       call sphsfromdists(ligcount, reccount, disl, disr,
      &           maxlig, maxrec, disttol,
      &           colormatch, ligsphcolor, recsphcolor, 
-     &           colortable, maxpts, maxcol, sphmatches)
-      call combinematches(sphmatches, ligsphcoords, recsphcoords,
+     &           colortable, maxpts, maxcol, sphmatches, nsph)
+      call combinematches(sphmatches, nsph, ligsphcoords, recsphcoords,
      &           disttol, disl, disr, 
      &           maxpts, maxcol, maxctr, maxor, maxatmpos, 
      &           minnodes, maxnodes, match,
